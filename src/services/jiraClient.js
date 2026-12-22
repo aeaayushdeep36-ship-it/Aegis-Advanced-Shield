@@ -85,6 +85,12 @@ export async function getIssue(issueKey, options = {}) {
     'issuetype',
     'project',
     'created',
+    // 'updated' backs the N-eye quorum staleness stamp
+    // (core/quorumPolicy.js): an approval recorded before the issue last
+    // changed does not count toward the seal's quorum. It is deliberately
+    // NOT part of the sealed snapshot — adding it there would change the
+    // attested field set and invalidate every existing seal.
+    'updated',
     'creator'
   ].join(',');
 

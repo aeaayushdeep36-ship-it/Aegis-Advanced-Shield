@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import HashCompareCard from './HashCompareCard';
 import ProofTimeline from './ProofTimeline';
+import QuorumPanel from './QuorumPanel';
 import StatusBadge from './StatusBadge';
 import { deriveState } from '../lib/complianceState';
+import { getSignatureMeta, SIGNATURE_TONES, formatSignatureKey } from '../lib/signatureState';
 import { openAtlassianUrl } from '../lib/urls';
 
 /**
@@ -188,8 +190,13 @@ export default function IssuePanel({ context }) {
               }`}
             />
             <div className="min-w-0">
-              <h2 className="font-semibold text-slate-900 text-xs truncate">Aegis Shield</h2>
-              <p className="text-[10px] text-slate-500 truncate">SOX 404 dual-control gate</p>
+              <h2 className="font-semibold text-slate-900 text-xs truncate flex items-center gap-1.5">
+                <span className="truncate">Aegis Shield</span>
+                <span className="px-1.5 py-px rounded bg-violet-100 text-violet-900 border border-violet-300 text-[9px] font-bold uppercase tracking-wider shrink-0">
+                  Advanced
+                </span>
+              </h2>
+              <p className="text-[10px] text-slate-500 truncate">SOX 404 dual-control · N-eye quorum · signed records</p>
             </div>
           </div>
 
@@ -203,6 +210,11 @@ export default function IssuePanel({ context }) {
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
+            {/* Seal record signature verdict (C3). Shown only on a sealed
+                issue; the full disclosure travels in the title tooltip. */}
+            {data?.sealed && data?.signature && (
+              <SignaturePill signature={data.signature} />
+            )}
             <StatusBadge status={state.status} />
           </div>
         </div>
@@ -299,10 +311,11 @@ export default function IssuePanel({ context }) {
       )}
 
       {/* Tabs */}
-      <div className="grid grid-cols-3 border border-slate-200 bg-white rounded-lg p-0.5 shadow-sm" role="tablist">
+      <div className="grid grid-cols-4 border border-slate-200 bg-white rounded-lg p-0.5 shadow-sm" role="tablist">
         {[
           { id: 'overview', label: 'Seal & Hash' },
           { id: 'contributors', label: 'Actors', count: data?.contributors?.length || 0 },
+          { id: 'quorum', label: 'Quorum' },
           { id: 'audit', label: 'Timeline' }
         ].map(tab => (
           <button
@@ -311,16 +324,16 @@ export default function IssuePanel({ context }) {
             role="tab"
             aria-selected={activeTab === tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`py-1.5 px-2 rounded-md text-[11px] font-semibold transition whitespace-nowrap flex items-center justify-center gap-1 ${
+            className={`py-1.5 px-1.5 rounded-md text-[11px] font-semibold transition whitespace-nowrap flex items-center justify-center gap-1 ${
               activeTab === tab.id
-                ? 'bg-slate-900 text-white shadow-sm'
+                ? 'bg-violet-900 text-white shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <span>{tab.label}</span>
-            {typeof tab.count === 'number' && (
+            {typeof tab.count === 'number' && tab.count > 0 && (
               <span className={`px-1.5 rounded-full text-[10px] ${
-                activeTab === tab.id ? 'bg-slate-700 text-slate-200' : 'bg-slate-100 text-slate-600'
+                activeTab === tab.id ? 'bg-violet-700 text-violet-100' : 'bg-slate-100 text-slate-600'
               }`}>
                 {tab.count}
               </span>
@@ -410,7 +423,12 @@ export default function IssuePanel({ context }) {
         </div>
       )}
 
-      {/* Tab 3 — proof timeline */}
+      {/* Tab 3 — N-eye quorum (C1) */}
+      {activeTab === 'quorum' && (
+        <QuorumPanel issueKey={issueKey} />
+      )}
+
+      {/* Tab 4 — proof timeline */}
       {activeTab === 'audit' && (
         <ProofTimeline
           sealed={data?.sealed}
@@ -437,7 +455,7 @@ export default function IssuePanel({ context }) {
           className={`w-full py-2 px-3 rounded-md font-semibold text-xs flex items-center justify-center gap-1.5 transition shadow-sm ${
             !state.canSeal
               ? 'bg-slate-100 text-slate-500 border border-slate-200 cursor-not-allowed'
-              : 'bg-slate-900 hover:bg-slate-800 text-white cursor-pointer'
+              : 'bg-violet-900 hover:bg-violet-800 text-white cursor-pointer'
           }`}
         >
           <Lock className="w-3.5 h-3.5" aria-hidden="true" />
@@ -479,5 +497,26 @@ export default function IssuePanel({ context }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * SignaturePill — the compact seal-signature verdict badge (C3).
+ *
+ * Renders the backend's four-state verdict with its tone and the full
+ * disclosure in the title tooltip. An absent/unknown verdict is shown as
+ * UNKNOWN, never as a pass.
+ */
+function SignaturePill({ signature }) {
+  const meta = getSignatureMeta(signature);
+  const toneClasses = SIGNATURE_TONES[meta.tone] || SIGNATURE_TONES.slate;
+  const keyHint = formatSignatureKey(signature?.keyId);
+  return (
+    <span
+      title={`${meta.detail}${keyHint ? ` Signing key: ${signature.keyId}` : ''}${signature?.reason ? ` Reason: ${signature.reason}` : ''}`}
+      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${toneClasses}`}
+    >
+      {meta.shortLabel}
+    </span>
   );
 }

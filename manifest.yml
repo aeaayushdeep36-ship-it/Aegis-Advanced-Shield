@@ -1,7 +1,7 @@
 modules:
   jira:issuePanel:
     - key: aegis-issue-panel
-      title: Aegis Shield Compliance
+      title: Aegis Advanced Compliance
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
       resource: sod-ui-resource
       resolver:
@@ -10,8 +10,8 @@ modules:
 
   jira:issueContext:
     - key: aegis-issue-context
-      title: Aegis Shield Compliance
-      label: Aegis Shield Compliance
+      title: Aegis Advanced Compliance
+      label: Aegis Advanced Compliance
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
       resource: sod-ui-resource
       resolver:
@@ -19,19 +19,28 @@ modules:
 
   jira:globalPage:
     - key: aegis-global-vault
-      title: Aegis Audit Vault
+      title: Aegis Advanced Vault
       resource: sod-ui-resource
       resolver:
         function: ui-resolver
 
   jira:workflowValidator:
     - key: aegis-sod-validator
-      name: Aegis Shield SoD & Tamper Validator
+      name: Aegis Advanced SoD & Tamper Validator
       description: Blocks a Jira transition when the approved seal was tampered with, when the proposed approver has a Segregation of Duties conflict, or when the evidence could not be read.
       function: workflow-validator
       projectTypes:
         - company-managed
         - team-managed
+
+  # NOTE — Bitbucket SoD gate (shelved):
+  # a `bitbucket:mergeCheck` module and `avi:bitbucket:*` triggers cannot
+  # live in THIS app: Forge rejects a manifest that declares Bitbucket
+  # (workspace-class) scopes together with Jira/Confluence (site-class)
+  # scopes ("Workspace scopes can not be used with site scopes"), and the
+  # merge-check module requires read:pullrequest:bitbucket. The gate is
+  # implemented and tested in src/validators/bitbucketMergeCheck.js and
+  # src/triggers/bitbucketWatcher.js but is deliberately NOT wired here.
 
   trigger:
     - key: aegis-tamper-watcher
@@ -40,9 +49,20 @@ modules:
         - avi:jira:updated:issue
         - avi:confluence:updated:page
 
+  # Scheduled verification sweep: the event-driven watcher cannot cover a
+  # change the platform never told us about (lost event, uninstalled app,
+  # pre-registration seal). The sweep re-verifies a bounded batch of sealed
+  # issues per run, round-robin, and voids any seal that no longer matches.
+  scheduledTrigger:
+    - key: aegis-verification-sweep
+      function: verification-sweep
+      interval: hour
+      filter:
+        appIsLicensed: true
+
   rovo:agent:
     - key: aegis-compliance-officer
-      name: Aegis Compliance Officer
+      name: Aegis Advanced Officer
       description: Reports Segregation of Duties clearance, seal integrity and coverage gaps across Jira and Confluence. Blocking a Jira transition is performed by the workflow validator, not by this agent.
       prompt: resource:agent-prompts;sod-agent-prompt.md
       conversationStarters:
@@ -69,9 +89,16 @@ modules:
           - find-clean-approvers
           - export-audit-packet
 
+  # B4 (Aegis Advanced): object storage for oversized audit-packet exports.
+  # KVS keeps the metadata records (checksum/size/createdAt); the packet
+  # bytes live here, above the KVS 512 KB per-value ceiling.
+  objectStore:
+    - key: aegis-export-archive
+      storageClass: standard
+
   rovo:mcp:
     - key: aegis-mcp-server
-      name: Aegis Shield MCP Server
+      name: Aegis Advanced MCP Server
       tools:
         - verify-clearance
         - detect-tamper-drift
@@ -152,6 +179,8 @@ modules:
       handler: index.findCleanApproversAction
     - key: action-export
       handler: index.exportAuditPacketAction
+    - key: verification-sweep
+      handler: index.verificationSweepHandler
 
 resources:
   - key: sod-ui-resource
@@ -200,6 +229,14 @@ permissions:
     - storage:app
 
 app:
+  rovo:
+    tag: aegis
+    description: Segregation-of-duties verification with tamper-evident seals
+    keywords:
+      - sod
+      - seal
+      - audit
+      - compliance
   runtime:
     name: nodejs24.x
   compatibility:
@@ -207,4 +244,4 @@ app:
       required: true
     confluence:
       required: false
-  id: ari:cloud:ecosystem::app/2e737949-4e3c-4022-a742-ce3be6897a07
+  id: ari:cloud:ecosystem::app/17e79fd5-4973-46ee-a62f-c53ebc60c01d

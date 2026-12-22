@@ -53,6 +53,7 @@ import { buildIssueSnapshot, buildPageEvidence, computeHash, extractPRLinks, SNA
 import { extractLinkedPageIds, extractUnresolvedConfluenceLinks } from './confluenceLinks.js';
 import { isDemoIssue } from './demoArtefacts.js';
 import { getSeal } from './storage.js';
+import { verifySealSignature } from './sealSigner.js';
 
 /**
  * The clearance verdict values. INDETERMINATE is a first-class outcome,
@@ -382,6 +383,8 @@ export async function evaluateTamper(issueKey, options = {}) {
       // but the flag is surfaced so the UI has one consistent shape.
       isDemo: false,
       tamperEvents: [],
+      // Shape-stable signature field: no record, nothing signed.
+      signature: { status: 'UNSIGNED', keyId: null, reason: 'no seal record' },
       status: 'UNSEALED'
     };
   }
@@ -569,7 +572,21 @@ export async function evaluateTamper(issueKey, options = {}) {
   let indeterminate = false;
   let status;
 
-  if (schemaMismatch) {
+  // ---- Seal record signature check (C3) --------------------------------
+  // Independent of the live-vs-sealed comparison above: this checks the
+  // STORED RECORD against its own signature. An INVALID signature is
+  // positive evidence of RECORD alteration and outranks everything else
+  // — a schema migration cannot explain an invalid signature, so it is
+  // checked first. UNVERIFIABLE (keyring unreadable, key removed,
+  // algorithm unknown) is a coverage gap: disclosed, never clean.
+  const signature = await verifySealSignature(seal);
+  const signatureInvalid = signature.status === 'INVALID';
+  const signatureUnverifiable = signature.status === 'UNVERIFIABLE';
+
+  if (signatureInvalid) {
+    tampered = true;
+    status = 'TAMPERED';
+  } else if (schemaMismatch) {
     indeterminate = true;
     status = 'INDETERMINATE';
   } else if (readableChanges.length > 0) {
@@ -588,6 +605,11 @@ export async function evaluateTamper(issueKey, options = {}) {
     // The readable parts match, but the verification was not complete.
     indeterminate = true;
     status = 'INDETERMINATE';
+  } else if (signatureUnverifiable) {
+    // Everything readable matches, but the record's own signature could
+    // not be checked. That is a gap, not a clean result.
+    indeterminate = true;
+    status = 'INDETERMINATE';
   } else {
     status = seal.status || 'SEALED';
   }
@@ -603,6 +625,22 @@ export async function evaluateTamper(issueKey, options = {}) {
       // happen if a source changed shape. Report it plainly.
       diff.push('The attested state differs from the sealed state, but no specific field could be isolated as the cause.');
     }
+  }
+
+  if (signatureInvalid) {
+    diff.push(
+      `Seal record signature is INVALID — a field covered by the signature (issue identity, ` +
+      `evidence digests, hash algorithm, timestamp, attesting actor, chain position) no longer ` +
+      `matches what was signed${signature.keyId ? ` (key ${signature.keyId})` : ''}. ` +
+      'This is a RECORD-level tamper signal, distinct from issue-content drift.'
+    );
+  }
+
+  if (signatureUnverifiable) {
+    diff.push(
+      `Seal signature could not be verified: ${signature.reason}. ` +
+      'This is a verification gap, NOT a clean result.'
+    );
   }
 
   if (indeterminate) {
@@ -647,6 +685,13 @@ export async function evaluateTamper(issueKey, options = {}) {
     // and it travels with the seal everywhere it is read.
     isDemo: seal.isDemo === true,
     tamperEvents: seal.tamperEvents || [],
+    // The record-integrity verdict for the seal itself (C3):
+    // VALID | INVALID | UNSIGNED | UNVERIFIABLE.
+    signature: {
+      status: signature.status,
+      keyId: signature.keyId || null,
+      reason: signature.reason || null
+    },
     status
   };
 }

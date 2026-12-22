@@ -1085,3 +1085,217 @@ test('the dashboard metrics disclose a truncated register without alleging alter
     'a truncation must not be worded as an alteration or a deletion'
   );
 });
+
+// ---------------------------------------------------------------------------
+// C1 — N-eye quorum: policy ops, approval register ops, seal gate
+// ---------------------------------------------------------------------------
+
+function quorumEntry(accountId, issueUpdated = '2026-11-25T12:00:00.000+0000') {
+  return {
+    accountId,
+    displayName: null,
+    recordedAt: '2026-11-25T10:00:00.000Z',
+    issueUpdated,
+    clearanceVerdict: 'CLEARED'
+  };
+}
+
+function sealAs(actorId) {
+  return callResolver(uiResolverHandler, 'approveAndSeal', {
+    payload: { issueKey: 'PAY-42' },
+    context: { accountId: actorId }
+  });
+}
+
+test('getQuorumPolicy with no record discloses the legacy single-approver model', async () => {
+  setupEnv();
+  const result = await callResolver(uiResolverHandler, 'getQuorumPolicy', { payload: {}, context: {} });
+  assert.equal(result.status, 'OK');
+  assert.equal(result.configured, false);
+  assert.equal(result.requiredApprovers, null);
+});
+
+test('saveQuorumPolicy accepts a valid N and getQuorumPolicy reflects it', async () => {
+  setupEnv();
+  const saved = await callResolver(uiResolverHandler, 'saveQuorumPolicy', {
+    payload: { requiredApprovers: 3 },
+    context: {}
+  });
+  assert.equal(saved.status, 'OK');
+  assert.equal(saved.configured, true);
+
+  const read = await callResolver(uiResolverHandler, 'getQuorumPolicy', { payload: {}, context: {} });
+  assert.equal(read.requiredApprovers, 3);
+  assert.equal(read.configured, true);
+});
+
+test('saveQuorumPolicy refuses out-of-range and non-integer values', async () => {
+  setupEnv();
+  for (const bad of [0, 11, 1.5, '3', true]) {
+    const result = await callResolver(uiResolverHandler, 'saveQuorumPolicy', {
+      payload: { requiredApprovers: bad },
+      context: {}
+    });
+    assert.equal(result.status, 'ERROR', `expected ERROR for ${String(bad)}`);
+    assert.equal(kvsStore.get('policy:quorum'), undefined, 'nothing may be persisted on refusal');
+  }
+});
+
+test('saveQuorumPolicy treats an absent field as a client fault, not a clear', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  const result = await callResolver(uiResolverHandler, 'saveQuorumPolicy', { payload: {}, context: {} });
+  assert.equal(result.status, 'ERROR');
+  assert.equal(kvsStore.get('policy:quorum').requiredApprovers, 2, 'the existing policy must survive');
+});
+
+test('saveQuorumPolicy with requiredApprovers null explicitly clears to the legacy model', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  const result = await callResolver(uiResolverHandler, 'saveQuorumPolicy', {
+    payload: { requiredApprovers: null },
+    context: {}
+  });
+  assert.equal(result.status, 'OK');
+  assert.equal(result.cleared, true);
+  assert.equal(kvsStore.get('policy:quorum'), undefined);
+});
+
+test('recordQuorumApproval with no policy records but discloses it does not gate sealing', async () => {
+  setupEnv();
+  const result = await callResolver(uiResolverHandler, 'recordQuorumApproval', {
+    payload: { issueKey: 'PAY-42' },
+    context: { accountId: 'acct-clean-1' }
+  });
+  assert.equal(result.status, 'RECORDED');
+  assert.equal(result.required, null);
+  assert.match(result.message, /legacy single-approver model/);
+});
+
+test('recordQuorumApproval refuses a contributor', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  const result = await callResolver(uiResolverHandler, 'recordQuorumApproval', {
+    payload: { issueKey: 'PAY-42' },
+    context: { accountId: 'acct-reporter' }
+  });
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.reason, 'CONFLICT');
+  assert.equal(kvsStore.get('quorum-approvals:PAY-42'), undefined);
+});
+
+test('recordQuorumApproval refuses without an identified actor', async () => {
+  setupEnv();
+  const result = await callResolver(uiResolverHandler, 'recordQuorumApproval', {
+    payload: { issueKey: 'PAY-42' },
+    context: {}
+  });
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.reason, 'NO_ACTOR');
+});
+
+test('getQuorumStatus returns the register with the issue key attached', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  kvsStore.set('quorum-approvals:PAY-42', {
+    issueKey: 'PAY-42',
+    approvals: [quorumEntry('acct-clean-1')],
+    updatedAt: '2026-11-25T10:00:00.000Z'
+  });
+  const result = await callResolver(uiResolverHandler, 'getQuorumStatus', {
+    payload: { issueKey: 'PAY-42' },
+    context: {}
+  });
+  assert.equal(result.status, 'OK');
+  assert.equal(result.issueKey, 'PAY-42');
+  assert.equal(result.current, 1);
+  assert.equal(result.required, 2);
+});
+
+test('approveAndSeal with no quorum policy seals and the seal discloses quorum was not applied', async () => {
+  setupEnv();
+  const result = await sealAs('acct-clean-1');
+  assert.equal(result.status, 'SEALED');
+  assert.equal(result.quorum.applied, false);
+
+  const seal = kvsStore.get('seal:PAY-42');
+  assert.equal(seal.quorum.applied, false);
+  assert.equal(seal.quorum.reason, 'NO_POLICY');
+});
+
+test('approveAndSeal with a quorum policy and no approvals blocks the seal', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  const result = await sealAs('acct-clean-1');
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.error, 'QUORUM_UNSATISFIED');
+  assert.equal(result.sealStatus, 'QUORUM_UNSATISFIED');
+  assert.equal(kvsStore.get('seal:PAY-42'), undefined, 'no seal may exist for a blocked seal attempt');
+});
+
+test('approveAndSeal seals once the required current approvals include the sealing actor', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  kvsStore.set('quorum-approvals:PAY-42', {
+    issueKey: 'PAY-42',
+    approvals: [quorumEntry('acct-clean-1'), quorumEntry('acct-clean-2')],
+    updatedAt: '2026-11-25T10:00:00.000Z'
+  });
+
+  const result = await sealAs('acct-clean-2');
+  assert.equal(result.status, 'SEALED');
+  assert.equal(result.quorum.applied, true);
+  assert.equal(result.quorum.required, 2);
+  assert.equal(result.quorum.current, 2);
+
+  const seal = kvsStore.get('seal:PAY-42');
+  assert.equal(seal.quorum.applied, true);
+  assert.equal(seal.quorum.current, 2);
+  assert.equal(seal.quorum.approvers.length, 2);
+  assert.match(result.message, /N-eye quorum/);
+});
+
+test('approveAndSeal blocks when the approvals exist but the sealing actor is not one of them', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  kvsStore.set('quorum-approvals:PAY-42', {
+    issueKey: 'PAY-42',
+    approvals: [quorumEntry('acct-clean-1'), quorumEntry('acct-clean-2')],
+    updatedAt: '2026-11-25T10:00:00.000Z'
+  });
+
+  const result = await sealAs('acct-outsider');
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.error, 'QUORUM_UNSATISFIED');
+  assert.equal(result.quorum.actorRecorded, false);
+  assert.match(result.message, /not among the current recorded approvers/);
+});
+
+test('approveAndSeal blocks when every approval is stale against the current issue state', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 2 });
+  kvsStore.set('quorum-approvals:PAY-42', {
+    issueKey: 'PAY-42',
+    approvals: [
+      quorumEntry('acct-clean-1', '2026-01-01T00:00:00.000+0000'),
+      quorumEntry('acct-clean-2', '2026-01-01T00:00:00.000+0000')
+    ],
+    updatedAt: '2026-01-01T00:00:00.000Z'
+  });
+
+  const result = await sealAs('acct-clean-1');
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.error, 'QUORUM_UNSATISFIED');
+  assert.equal(result.quorum.current, 0);
+  assert.equal(result.quorum.staleCount, 2);
+  assert.match(result.message, /stale/i);
+});
+
+test('approveAndSeal fails closed on a corrupt quorum policy', async () => {
+  setupEnv();
+  kvsStore.set('policy:quorum', { requiredApprovers: 'lots' });
+  const result = await sealAs('acct-clean-1');
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.error, 'QUORUM_POLICY_CORRUPT');
+  assert.equal(kvsStore.get('seal:PAY-42'), undefined);
+});

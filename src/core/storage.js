@@ -77,6 +77,8 @@
 
 import { createHash } from 'crypto';
 import { kvs as storage } from '@forge/kvs';
+import { computeMerkleRoot } from './merkle.js';
+import { signSealRecord } from './sealSigner.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -250,6 +252,45 @@ export function computeChainHash({ seq, prevHash, sealedHash, sealedAt, issueKey
 }
 
 /**
+ * computeChainHashV2({ seq, prevHash, sealedHash, sealedAt, issueKey, sealedBy, signatureValue })
+ *
+ * The chain digest for SIGNED (v2) seal records. It covers everything the
+ * v1 formula covers, plus two bindings:
+ *
+ *   - `sealedBy`       — the attesting actor is part of the chain link,
+ *                        so swapping the actor on a record breaks it;
+ *   - `signatureValue` — the Ed25519 signature is part of the chain
+ *                        link, so STRIPPING or REPLACING the signature
+ *                        breaks the chain even if the attacker recomputes
+ *                        nothing else.
+ *
+ * The `v2|` prefix makes the formula self-describing and collision-free
+ * against v1: recomputing a v2 record with the v1 formula (a downgrade
+ * attempt) can never match the stored v2 hash.
+ *
+ * VERIFICATION IS VERSION-DISPATCHED: a record with sealVersion 2 is
+ * checked with this formula, every other record with computeChainHash.
+ * Old seals keep verifying under the formula they were written with.
+ *
+ * @param {object} params
+ * @returns {string} 64-character hex digest
+ */
+export function computeChainHashV2({ seq, prevHash, sealedHash, sealedAt, issueKey, sealedBy, signatureValue }) {
+  const payload = [
+    'v2',
+    String(seq),
+    String(prevHash || ''),
+    String(sealedHash || ''),
+    String(sealedAt || ''),
+    String(issueKey || ''),
+    String(sealedBy || ''),
+    String(signatureValue || '')
+  ].join('|');
+
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+/**
  * estimateRecordBytes(value)
  *
  * Approximate the serialized size of a record. Used for the KVS value
@@ -319,33 +360,52 @@ export async function saveSeal(issueKey, sealData) {
   const previous = await kvsGet(`seal:${issueKey}`).catch(() => null);
   const existingChain = previous?.chain;
 
-  let chainInfo;
+  // ---- Chain POSITION (seq, prevHash) --------------------------------
+  // Resolved first: the signature covers the seal's chain position, so
+  // the position must be known before the record can be signed.
+  let seq;
+  let prevHash;
   let promoted = false;
   if (existingChain && Number.isFinite(existingChain.seq)) {
-    chainInfo = {
-      seq: existingChain.seq,
-      prevHash: existingChain.prevHash,
-      hash: computeChainHash({
-        seq: existingChain.seq,
-        prevHash: existingChain.prevHash,
-        sealedHash: sealData.sealedHash,
-        sealedAt,
-        issueKey
-      })
-    };
+    // Re-seal: keep the ORIGINAL position (see the comment above).
+    seq = existingChain.seq;
+    prevHash = existingChain.prevHash;
   } else {
-    // Build the chain link BEFORE writing anything, using the CURRENT
-    // tail of the chain. Reading the tail first and writing the new seal
-    // second keeps the two in agreement.
-    chainInfo = await buildChainLink(issueKey, sealData.sealedHash, sealedAt);
+    const position = await buildChainPosition(issueKey);
+    seq = position.seq;
+    prevHash = position.prevHash;
 
     // A seal that already existed but carried NO chain link (data
     // written before the chain feature existed) is being given a brand
-    // new chain position — the newest one. Its index position must be
-    // moved to the head to match, otherwise the index order and the seq
-    // order would disagree.
+    // new chain position — the newest one. Its index position must then
+    // be moved to the head to match, otherwise the index order and the
+    // seq order would disagree.
     promoted = Boolean(previous);
   }
+
+  // ---- v2 signing (C3) ------------------------------------------------
+  //
+  // EVERY seal written from now on is signed. Signing is part of the
+  // write, not an optional decoration: a corrupt keyring or a KVS
+  // failure blocks the seal (fail closed) rather than silently writing
+  // an unsigned record that would later verify as UNSIGNED.
+  const signed = await signSealRecord({ issueKey, sealData, sealedAt, seq });
+
+  // The chain link covers the signature itself (chain v2), so stripping
+  // or replacing the signature on a stored record breaks the chain.
+  const chainInfo = {
+    seq,
+    prevHash,
+    hash: computeChainHashV2({
+      seq,
+      prevHash,
+      sealedHash: sealData.sealedHash,
+      sealedAt,
+      issueKey,
+      sealedBy: sealData.sealedBy,
+      signatureValue: signed.signature.value
+    })
+  };
 
   const record = {
     ...sealData,
@@ -378,6 +438,14 @@ export async function saveSeal(issueKey, sealData) {
     statusHistory: Array.isArray(sealData.statusHistory) && sealData.statusHistory.length > 0
       ? sealData.statusHistory
       : [{ from: null, to: sealData.status || 'SEALED', at: sealedAt }],
+    // ---- v2 signing fields (C3) ---------------------------------------
+    // Placed AFTER the spread so a caller-supplied stale value can never
+    // shadow what was actually signed.
+    sealVersion: signed.sealVersion,
+    hashAlgorithm: signed.hashAlgorithm,
+    snapshotHash: signed.snapshotHash,
+    evidenceHash: signed.evidenceHash,
+    signature: signed.signature,
     chain: chainInfo
   };
 
@@ -483,13 +551,29 @@ async function relinkChainAfter(seq) {
 
   for (const entry of affected) {
     const prevHash = previousHash;
-    const hash = computeChainHash({
-      seq: entry.chain.seq,
-      prevHash,
-      sealedHash: entry.seal.sealedHash,
-      sealedAt: entry.seal.sealedAt,
-      issueKey: entry.seal.issueKey || entry.key
-    });
+    // VERSION DISPATCH: a re-seal cascade re-links whatever mix of v1
+    // (legacy, unsigned) and v2 (signed) records follows the re-sealed
+    // one. A v2 record's chain hash covers its signature value, which
+    // the cascade does NOT change — prevHash is deliberately not part
+    // of the signature, so re-linking never requires re-signing and the
+    // original signing key's attestation survives the cascade intact.
+    const hash = entry.seal.sealVersion === 2
+      ? computeChainHashV2({
+          seq: entry.chain.seq,
+          prevHash,
+          sealedHash: entry.seal.sealedHash,
+          sealedAt: entry.seal.sealedAt,
+          issueKey: entry.seal.issueKey || entry.key,
+          sealedBy: entry.seal.sealedBy,
+          signatureValue: entry.seal.signature?.value
+        })
+      : computeChainHash({
+          seq: entry.chain.seq,
+          prevHash,
+          sealedHash: entry.seal.sealedHash,
+          sealedAt: entry.seal.sealedAt,
+          issueKey: entry.seal.issueKey || entry.key
+        });
 
     await kvsSet(`seal:${entry.key}`, {
       ...entry.seal,
@@ -501,9 +585,13 @@ async function relinkChainAfter(seq) {
 }
 
 /**
- * buildChainLink(issueKey, sealedHash, sealedAt)
+ * buildChainPosition(issueKey)
  *
- * Compute the chain link for a NEW seal, given the current chain state.
+ * Resolve the chain POSITION (seq, prevHash) for a NEW seal, given the
+ * current chain state. The hash itself is NOT computed here: a v2 seal
+ * cannot be hashed until it is signed, and the signature covers the
+ * position — so position-first, sign-second, hash-third is the only
+ * order that works for both seal versions.
  *
  * The chain is CHRONOLOGICAL: `seq` 1 is the oldest seal, and
  * `prevHash` points at the seal that was sealed BEFORE this one.
@@ -519,11 +607,9 @@ async function relinkChainAfter(seq) {
  * the head's seq) keeps `seq` monotonic even if the head was re-sealed.
  *
  * @param {string} issueKey
- * @param {string} sealedHash
- * @param {string} sealedAt
- * @returns {Promise<{ seq: number, prevHash: string, hash: string }>}
+ * @returns {Promise<{ seq: number, prevHash: string }>}
  */
-async function buildChainLink(issueKey, sealedHash, sealedAt) {
+async function buildChainPosition(issueKey) {
   const index = await readAuditIndex();
 
   // The chronologically newest seal is the one with the HIGHEST seq.
@@ -543,9 +629,8 @@ async function buildChainLink(issueKey, sealedHash, sealedAt) {
 
   const prevHash = newestHash || CHAIN_GENESIS;
   const seq = maxSeq + 1;
-  const hash = computeChainHash({ seq, prevHash, sealedHash, sealedAt, issueKey });
 
-  return { seq, prevHash, hash };
+  return { seq, prevHash };
 }
 
 /**
@@ -1041,13 +1126,29 @@ export function verifyChain(index, sealsByKey, unreadable = new Set()) {
     }
 
     // The seal's own content must still hash to the recorded value.
-    const recomputed = computeChainHash({
-      seq: chain.seq,
-      prevHash: chain.prevHash,
-      sealedHash: seal.sealedHash,
-      sealedAt: seal.sealedAt,
-      issueKey: seal.issueKey || key
-    });
+    // VERSION DISPATCH: v2 records are checked with the v2 formula,
+    // which additionally covers sealedBy and the signature value — so
+    // stripping or replacing a signature, or swapping the attesting
+    // actor, breaks the chain. Downgrading a v2 record to look like a
+    // v1 seal is caught too: the stored hash was produced by the v2
+    // formula, and the v1 recomputation can never match it.
+    const recomputed = seal.sealVersion === 2
+      ? computeChainHashV2({
+          seq: chain.seq,
+          prevHash: chain.prevHash,
+          sealedHash: seal.sealedHash,
+          sealedAt: seal.sealedAt,
+          issueKey: seal.issueKey || key,
+          sealedBy: seal.sealedBy,
+          signatureValue: seal.signature?.value
+        })
+      : computeChainHash({
+          seq: chain.seq,
+          prevHash: chain.prevHash,
+          sealedHash: seal.sealedHash,
+          sealedAt: seal.sealedAt,
+          issueKey: seal.issueKey || key
+        });
 
     if (recomputed !== chain.hash) {
       result.chainValid = false;
@@ -1483,4 +1584,397 @@ export async function purgeLegacyAndDemoSeals() {
   }
 
   return { removedCount, remainingCount: keptKeys.length };
+}
+
+// ---------------------------------------------------------------------------
+// Change freeze policy  —  policy:freeze
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the configured change freeze windows.
+ *
+ * The record is a plain array of window objects. Semantics (validation,
+ * boundary rules, corrupt-record handling) live in core/freezePolicy.js so
+ * the validator and the resolver share ONE implementation; this module only
+ * stores and reads bytes, exactly as it does for seals.
+ */
+export const FREEZE_POLICY_KEY = 'policy:freeze';
+
+/**
+ * getFreezePolicyRecord()
+ *
+ * Read the raw freeze policy record. Returns undefined when no policy has
+ * ever been configured (a legitimate state: no freeze in effect). Throws on
+ * KVS failure so callers can distinguish "no policy" from "store is down".
+ *
+ * @returns {Promise<any>}
+ */
+export async function getFreezePolicyRecord() {
+  return kvsGet(FREEZE_POLICY_KEY);
+}
+
+/**
+ * saveFreezePolicyRecord(windows)
+ *
+ * Persist a validated window list. Shape is checked here (it is an array);
+ * entry semantics are checked by freezePolicy.normaliseFreezeWindows BEFORE
+ * this is called, so a corrupt record can never be written from the UI.
+ *
+ * @param {object[]} windows
+ * @returns {Promise<void>}
+ */
+export async function saveFreezePolicyRecord(windows) {
+  if (!Array.isArray(windows)) {
+    throw new Error('saveFreezePolicyRecord expects an array of freeze windows');
+  }
+  await kvsSet(FREEZE_POLICY_KEY, windows);
+}
+
+// ---------------------------------------------------------------------------
+// JSM (service request) policy  —  policy:jsm
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the configured JSM request-detection policy.
+ *
+ * Record shape: { requestIssueTypes: string[] } — the issue type names that
+ * identify a Jira issue as a service-desk request for the requester-
+ * independence gate (core/jsmPolicy.js). As with the freeze policy, this
+ * module owns the BYTES only: defaults, normalisation and corrupt-record
+ * handling live in jsmPolicy.js so the validator and the resolver share
+ * ONE implementation.
+ */
+export const JSM_POLICY_KEY = 'policy:jsm';
+
+/**
+ * getJsmPolicyRecord()
+ *
+ * Read the raw JSM policy record. Returns undefined when no policy has ever
+ * been configured (a legitimate state: the disclosed default applies).
+ * Throws on KVS failure so callers can distinguish "no policy" from "store
+ * is down".
+ *
+ * @returns {Promise<any>}
+ */
+export async function getJsmPolicyRecord() {
+  return kvsGet(JSM_POLICY_KEY);
+}
+
+/**
+ * saveJsmPolicyRecord(record)
+ *
+ * Persist a JSM policy object. Shape is checked here; entry semantics are
+ * checked by jsmPolicy.normaliseJsmPolicy BEFORE this is called, so a
+ * corrupt record can never be written from the UI.
+ *
+ * @param {object} record - { requestIssueTypes: string[] }
+ * @returns {Promise<void>}
+ */
+export async function saveJsmPolicyRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new Error('saveJsmPolicyRecord expects a policy object { requestIssueTypes }');
+  }
+  await kvsSet(JSM_POLICY_KEY, record);
+}
+
+// ---------------------------------------------------------------------------
+// N-eye quorum policy + approval register
+//   —  policy:quorum, quorum-approvals:<issueKey>
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the configured N-eye quorum policy:
+ *   { requiredApprovers: number }
+ *
+ * An absent record is a legitimate state: the legacy single-independent-
+ * approver model, disclosed by the gate rather than assumed silently.
+ * Semantics (bounds, normalisation, corrupt-record handling) live in
+ * core/quorumPolicy.js; this module owns the bytes only.
+ */
+export const QUORUM_POLICY_KEY = 'policy:quorum';
+
+/**
+ * getQuorumPolicyRecord() — raw policy record; undefined when never configured.
+ * Throws on KVS failure so callers can distinguish "no policy" from "down".
+ *
+ * @returns {Promise<any>}
+ */
+export async function getQuorumPolicyRecord() {
+  return kvsGet(QUORUM_POLICY_KEY);
+}
+
+/**
+ * saveQuorumPolicyRecord(record) — persist { requiredApprovers }.
+ * Entry semantics are checked by quorumPolicy.normaliseQuorumPolicy BEFORE
+ * this is called, so a corrupt record can never be written from the UI.
+ *
+ * @param {object} record
+ * @returns {Promise<void>}
+ */
+export async function saveQuorumPolicyRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new Error('saveQuorumPolicyRecord expects a policy object { requiredApprovers }');
+  }
+  await kvsSet(QUORUM_POLICY_KEY, record);
+}
+
+/**
+ * clearQuorumPolicyRecord() — remove the policy, returning the app to the
+ * legacy single-independent-approver model. An explicit administrator act;
+ * the UI sends it as requiredApprovers: null.
+ *
+ * @returns {Promise<void>}
+ */
+export async function clearQuorumPolicyRecord() {
+  await storage.delete(QUORUM_POLICY_KEY);
+}
+
+/**
+ * quorumApprovalKey(issueKey) — the KVS key of an issue's approval register.
+ * The issue key is validated before it reaches a key, exactly as for seals:
+ * an unvalidated component could let one record address another's namespace.
+ *
+ * @param {string} issueKey
+ * @returns {string}
+ */
+export function quorumApprovalKey(issueKey) {
+  return `quorum-approvals:${assertIssueKey(issueKey)}`;
+}
+
+/**
+ * getQuorumApprovalRecord(issueKey) — the raw register, or null when the
+ * issue has no register (or the stored value is not a usable object).
+ *
+ * @param {string} issueKey
+ * @returns {Promise<object|null>}
+ */
+export async function getQuorumApprovalRecord(issueKey) {
+  const value = await kvsGet(quorumApprovalKey(issueKey));
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * saveQuorumApprovalRecord(issueKey, record) — persist the register.
+ *
+ * @param {string} issueKey
+ * @param {object} record
+ * @returns {Promise<void>}
+ */
+export async function saveQuorumApprovalRecord(issueKey, record) {
+  await kvsSet(quorumApprovalKey(issueKey), record);
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled sweep state  —  sweep:last
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the last scheduled-sweep run record:
+ *   { cursor, lastRunAt, verified, indeterminate, tampered, failed, population }
+ *
+ * The cursor makes the sweep round-robin across the register so every sealed
+ * issue is revisited within a bounded number of runs instead of the same
+ * head-of-index issues being checked forever.
+ */
+export const SWEEP_STATE_KEY = 'sweep:last';
+
+/**
+ * getSweepState() — last sweep run record, or null when none has run.
+ * @returns {Promise<object|null>}
+ */
+export async function getSweepState() {
+  const value = await kvsGet(SWEEP_STATE_KEY);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * saveSweepState(state) — persist a sweep run record.
+ * @param {object} state
+ * @returns {Promise<void>}
+ */
+export async function saveSweepState(state) {
+  await kvsSet(SWEEP_STATE_KEY, state);
+}
+
+// ---------------------------------------------------------------------------
+// Merkle checkpoint  —  chain:merkle
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the pinned Merkle checkpoint record:
+ *   { root, leafCount, computedAt }
+ *
+ * A checkpoint is a PINNING event: it records the register-integrity root at
+ * the moment an administrator (or an export) chose to freeze it for
+ * comparison. It is never rewritten by a background job, so "the root moved"
+ * always means the register changed after the pin.
+ */
+export const MERKLE_CHECKPOINT_KEY = 'chain:merkle';
+
+/**
+ * getMerkleCheckpointRecord() — pinned checkpoint, or null when none pinned.
+ * @returns {Promise<object|null>}
+ */
+export async function getMerkleCheckpointRecord() {
+  const value = await kvsGet(MERKLE_CHECKPOINT_KEY);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * saveMerkleCheckpointRecord(record) — pin a checkpoint and return it.
+ * @param {object} record
+ * @returns {Promise<object>}
+ */
+export async function saveMerkleCheckpointRecord(record) {
+  await kvsSet(MERKLE_CHECKPOINT_KEY, record);
+  return record;
+}
+
+/**
+ * computeRegisterMerkleRoot()
+ *
+ * Recompute the Merkle root over the CURRENT chained register without
+ * writing anything. Leaves are the seals' chain hashes in chronological
+ * (seq-ascending) order — the same order verifyChain walks.
+ *
+ * Returns null when the register holds no chained seals: a root over an
+ * empty population would be a meaningless "proof", so callers must disclose
+ * the empty case rather than quote a digest.
+ *
+ * @returns {Promise<{root: string, leafCount: number}|null>}
+ */
+export async function computeRegisterMerkleRoot() {
+  const seals = await listSealsByChain();
+  const leaves = seals
+    .map((seal) => (seal.chain ? seal.chain.hash : null))
+    .filter((hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash));
+  const root = computeMerkleRoot(leaves);
+  if (root === null) return null;
+  return { root, leafCount: leaves.length };
+}
+
+/**
+ * refreshMerkleCheckpoint()
+ *
+ * Recompute the root and PIN it as a new checkpoint record. Returns null
+ * when the register holds no chained seals (nothing to pin).
+ *
+ * @returns {Promise<{root: string, leafCount: number, computedAt: string}|null>}
+ */
+export async function refreshMerkleCheckpoint() {
+  const fresh = await computeRegisterMerkleRoot();
+  if (!fresh) return null;
+  const record = { ...fresh, computedAt: new Date().toISOString() };
+  await saveMerkleCheckpointRecord(record);
+  return record;
+}
+
+// ---------------------------------------------------------------------------
+// Pull-request seals  —  pr-seal:<workspaceUuid>:<repositoryUuid>:<pullRequestId>
+// ---------------------------------------------------------------------------
+
+/**
+ * Maximum number of PR seals indexed per repository.
+ *
+ * KVS has no prefix scan, so a per-repository index key keeps the push
+ * handler O(index) instead of impossible. Capped like the doc-watch list so
+ * one pathological repository cannot grow the index without bound; the cap
+ * is disclosed by dropping the OLDEST ids, which is why a PR seal can age
+ * out of the index (the record itself survives under its own key).
+ */
+export const MAX_PR_SEAL_INDEX = 500;
+
+/**
+ * prSealKey(workspaceUuid, repositoryUuid, pullRequestId)
+ *
+ * Build the KVS key for a PR seal. Each component is validated before it
+ * reaches a key: a component containing a colon or a non-string would let
+ * one record address another's namespace, the same reason issue keys are
+ * validated in isValidIssueKey.
+ *
+ * @param {any} workspaceUuid
+ * @param {any} repositoryUuid
+ * @param {any} pullRequestId
+ * @returns {string}
+ * @throws {Error} when a component is unusable
+ */
+export function prSealKey(workspaceUuid, repositoryUuid, pullRequestId) {
+  const parts = [workspaceUuid, repositoryUuid];
+  for (const part of parts) {
+    if (typeof part !== 'string' || !part || part.includes(':')) {
+      throw new Error(`Invalid PR seal key component: ${JSON.stringify(part)}`);
+    }
+  }
+  const id = Number(pullRequestId);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new Error(`Invalid PR seal key component: ${JSON.stringify(pullRequestId)}`);
+  }
+  return `pr-seal:${workspaceUuid}:${repositoryUuid}:${id}`;
+}
+
+/**
+ * prSealIndexKey(workspaceUuid, repositoryUuid)
+ *
+ * @param {string} workspaceUuid
+ * @param {string} repositoryUuid
+ * @returns {string}
+ */
+export function prSealIndexKey(workspaceUuid, repositoryUuid) {
+  return `pr-seal-index:${workspaceUuid}:${repositoryUuid}`;
+}
+
+/**
+ * getPrSeal(workspaceUuid, repositoryUuid, pullRequestId)
+ *
+ * Read one PR seal record, or null when none exists.
+ *
+ * @returns {Promise<object|null>}
+ */
+export async function getPrSeal(workspaceUuid, repositoryUuid, pullRequestId) {
+  const key = prSealKey(workspaceUuid, repositoryUuid, pullRequestId);
+  const value = await kvsGet(key);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * savePrSeal(record)
+ *
+ * Persist a PR seal record and keep the per-repository index in step.
+ * The index is updated BEFORE the record write is relied upon: a record
+ * without an index entry is invisible to the push handler, and a missing
+ * index entry is recoverable (the record re-adds itself on the next event),
+ * while the reverse would silently drop coverage.
+ *
+ * @param {object} record - must carry workspaceUuid, repositoryUuid, pullRequestId
+ * @returns {Promise<void>}
+ */
+export async function savePrSeal(record) {
+  const key = prSealKey(record.workspaceUuid, record.repositoryUuid, record.pullRequestId);
+  const indexKey = prSealIndexKey(record.workspaceUuid, record.repositoryUuid);
+
+  const index = await kvsGet(indexKey);
+  const ids = Array.isArray(index) ? index : [];
+  if (!ids.includes(record.pullRequestId)) {
+    // Newest-first, capped: the oldest ids age out of the INDEX, not of storage.
+    await kvsSet(indexKey, [record.pullRequestId, ...ids].slice(0, MAX_PR_SEAL_INDEX));
+  }
+
+  await kvsSet(key, record);
+}
+
+/**
+ * listRepoPrSeals(workspaceUuid, repositoryUuid)
+ *
+ * Every PR seal record indexed for a repository, in index order. Dead
+ * index entries (record deleted) are skipped; unreadable ones are skipped
+ * too — the push handler treats an unreadable seal as "not observed",
+ * which is the honest state: it cannot void what it cannot read.
+ *
+ * @returns {Promise<object[]>}
+ */
+export async function listRepoPrSeals(workspaceUuid, repositoryUuid) {
+  const index = await kvsGet(prSealIndexKey(workspaceUuid, repositoryUuid));
+  const ids = Array.isArray(index) ? index : [];
+  const records = await Promise.all(ids.map((id) => getPrSeal(workspaceUuid, repositoryUuid, id)));
+  return records.filter((record) => record !== null);
 }

@@ -98,8 +98,12 @@ export const tamperWatcherHandler = async (event) => {
  *
  * @param {object} seal
  * @returns {boolean}
+ *
+ * EXPORTED: the scheduled verification sweep raises alerts through the same
+ * debounce window, so both detectors share one implementation and cannot
+ * drift apart into an alert storm.
  */
-function isWithinDebounce(seal) {
+export function isWithinDebounce(seal) {
   const lastAlert = seal?.lastTamperAlertAt;
   if (!lastAlert) return false;
   const lastAlertMs = new Date(lastAlert).getTime();

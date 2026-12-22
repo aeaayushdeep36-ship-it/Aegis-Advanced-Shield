@@ -291,3 +291,59 @@ test('the report renders without a seal record and without verification input', 
   assert.match(html, /No status transitions were recorded/);
   assert.match(html, /No tamper events were recorded for this seal/);
 });
+
+// ---------------------------------------------------------------------------
+// Register integrity checkpoint section
+// ---------------------------------------------------------------------------
+
+test('the report quotes the Merkle root with its leaf count and coverage caveat', () => {
+  const html = buildAuditReportHtml(makeSeal(), 'PAY-42', [], {
+    tamperStatus: 'SEALED',
+    failedSources: [],
+    registerIntegrity: { root: 'f'.repeat(64), leafCount: 3 }
+  });
+
+  assert.match(html, /Register Integrity Checkpoint/);
+  assert.ok(html.includes('f'.repeat(64)));
+  assert.match(html, /3 chained seal record/);
+  // The root must never be quoted without saying what it covers.
+  assert.match(html, /covers ONLY the chained leaves/i);
+  assert.match(html, /not a signature/i);
+});
+
+test('an empty register reports that no root exists rather than quoting nothing', () => {
+  const html = buildAuditReportHtml(makeSeal(), 'PAY-42', [], {
+    tamperStatus: 'SEALED',
+    failedSources: [],
+    registerIntegrity: null
+  });
+
+  assert.match(html, /Register Integrity Checkpoint/);
+  assert.match(html, /no chained seal records/i);
+});
+
+test('a failed root computation is reported as an availability failure, not an empty register', () => {
+  const html = buildAuditReportHtml(makeSeal(), 'PAY-42', [], {
+    tamperStatus: 'SEALED',
+    failedSources: [],
+    registerIntegrity: null,
+    registerIntegrityError: 'KVS read failed for "audit-index"'
+  });
+
+  assert.match(html, /could NOT be computed at export time/i);
+  assert.match(html, /availability failure, not a finding/i);
+  assert.doesNotMatch(html, /no chained seal records/i);
+});
+
+test('a hostile register-integrity value cannot inject markup into the page', () => {
+  const hostile = '<script>alert(1)</script>';
+  const html = buildAuditReportHtml(makeSeal(), 'PAY-42', [], {
+    tamperStatus: 'SEALED',
+    failedSources: [],
+    registerIntegrity: { root: hostile, leafCount: 1 },
+    registerIntegrityError: hostile
+  });
+
+  assert.doesNotMatch(html, /<script>/i);
+  assert.ok(html.includes('&' + 'lt;script' + '&' + 'gt;'));
+});

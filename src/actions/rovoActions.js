@@ -45,9 +45,10 @@
  */
 
 import { evaluateClearance, evaluateTamper, findCleanApprovers } from '../core/sodEngine.js';
-import { getSeal } from '../core/storage.js';
+import { getSeal, computeRegisterMerkleRoot } from '../core/storage.js';
 import { buildAuditReportHtml, createAuditPage, getFirstSpace } from '../services/confluenceClient.js';
 import { getSiteBaseUrl } from '../services/jiraClient.js';
+import { archiveAuditPacket, buildArchiveFooterHtml } from '../core/exportArchive.js';
 
 // ---------------------------------------------------------------------------
 // Action 1: verify-clearance
@@ -395,8 +396,22 @@ export const exportAuditPacketAction = async (payload) => {
       ...(tamperResult.failedSources || [])
     ];
 
-    const reportHtml = buildAuditReportHtml(seal, issueKey, clearanceResult.contributors, {
+    // The register-integrity root is RECOMPUTED at export time and never
+    // pinned by the export: the packet states what the register looked like
+    // at this moment, not what an earlier pin claimed. A store failure is
+    // reported as an availability failure, never as an empty register.
+    let registerIntegrity = null;
+    let registerIntegrityError = null;
+    try {
+      registerIntegrity = await computeRegisterMerkleRoot();
+    } catch (err) {
+      registerIntegrityError = err?.message || 'unknown error';
+    }
+
+    let reportHtml = buildAuditReportHtml(seal, issueKey, clearanceResult.contributors, {
       tamperStatus,
+      registerIntegrity,
+      registerIntegrityError,
       // The segregation-of-duties verdict is deliberately NOT passed here.
       // The report reads it from the seal record, because the live
       // evaluation it is derived from uses a placeholder candidate.
@@ -405,6 +420,14 @@ export const exportAuditPacketAction = async (payload) => {
       sealedBy: seal?.sealedBy || null,
       isDemo
     });
+    // B4: oversized packets are archived to the object store BEFORE the
+    // page is written, so the page footer can state exactly what happened
+    // to the archive — including when the archive did not happen. An
+    // archive failure never fails the export: the packet is a reporting
+    // artefact and the report itself is the primary output.
+    const archiveResult = await archiveAuditPacket({ issueKey, html: reportHtml });
+    reportHtml = `${reportHtml}${buildArchiveFooterHtml(archiveResult)}`;
+
     const pageTitle = `Aegis Audit Report — ${issueKey} — ${new Date().toISOString().slice(0, 10)}${isDemo ? ' — SANDBOX DEMO' : ''}`;
 
     const page = await createAuditPage(spaceId, pageTitle, reportHtml);
@@ -445,6 +468,17 @@ export const exportAuditPacketAction = async (payload) => {
       tamperEventCount: seal?.tamperEvents?.length || 0,
       partialCoverage: clearanceResult.partialCoverage || tamperResult.indeterminate === true,
       failedSources,
+      // B4: what happened to the object store archive of this packet.
+      // `archived: false` with a reason/error is a complete, honest answer
+      // — the page footer carries the same statement for page readers.
+      exportArchive: {
+        archived: archiveResult.archived,
+        objectKey: archiveResult.objectKey || null,
+        checksum: archiveResult.checksum || null,
+        size: archiveResult.size,
+        reason: archiveResult.reason || null,
+        error: archiveResult.error || null
+      },
       message: `Audit packet exported to Confluence: "${pageTitle}". View at: ${pageUrl}` +
         (isDemo ? ' NOTE: this is sandbox demo content — the packet demonstrates the control and is not evidence of a controlled production change.' : '')
     };

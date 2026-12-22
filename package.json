@@ -1,7 +1,7 @@
 {
-  "name": "aegis-shield",
+  "name": "aegis-advanced",
   "version": "1.0.0",
-  "description": "Aegis Shield - Cross-Product Segregation of Duties and Cryptographic Tamper Seals",
+  "description": "Aegis Advanced - Aegis Shield with Tier B expansions (Codegeist 2026 working copy)",
   "private": true,
   "main": "src/index.js",
   "scripts": {
@@ -12,6 +12,7 @@
     "@forge/api": "^8.5.0",
     "@forge/bridge": "^7.3.0",
     "@forge/kvs": "^2.1.2",
+    "@forge/object-store": "^3.1.3",
     "@forge/react": "^12.5.0",
     "@forge/resolver": "^2.0.2",
     "react": "^18.2.0"

@@ -454,7 +454,13 @@ export async function createPage(spaceId, title, storageBody, parentId = null) {
  *     tamperStatus:      'SEALED' | 'TAMPERED' | 'INDETERMINATE' | 'UNSEALED',
  *     failedSources:     string[],   // sources that could not be read NOW
  *     sealedAt:          string|null,
- *     sealedBy:          string|null
+ *     sealedBy:          string|null,
+ *     registerIntegrity: { root: string, leafCount: number }|null,
+ *                        // Merkle root over the register's chained leaves,
+ *                        // recomputed at export time (never pinned by it)
+ *     registerIntegrityError: string|null
+ *                        // set when the root could not be computed: an
+ *                        // availability failure, reported as such
  *   }
  *   OPTIONAL — a missing object degrades every statement to "not
  *   reported" rather than to a false claim.
@@ -527,6 +533,35 @@ export function buildAuditReportHtml(sealRecord, issueKey, contributors = [], ve
     recordedFailedSources: Array.isArray(sodEvidence?.failedSources) ? sodEvidence.failedSources : []
   });
 
+  // ---- Register integrity checkpoint section ----------------------------
+  //
+  // The Merkle root pins the SHAPE of the register at export time. It is
+  // reported with its leaf count and with the explicit statement that a
+  // digest verifies nothing by itself — quoting a root without saying what
+  // it covers would be exactly the kind of number dressed as evidence this
+  // report exists to avoid.
+  const registerIntegrity = (verification.registerIntegrity && typeof verification.registerIntegrity === 'object')
+    ? verification.registerIntegrity
+    : null;
+  const registerIntegrityError = typeof verification.registerIntegrityError === 'string'
+    ? verification.registerIntegrityError
+    : null;
+
+  let registerCheckpointHtml;
+  if (registerIntegrityError) {
+    registerCheckpointHtml = `<p>The register-integrity root could NOT be computed at export time (${escapeHtml(registerIntegrityError)}). No root is reported. This is an availability failure, not a finding about the register.</p>`;
+  } else if (registerIntegrity) {
+    registerCheckpointHtml = `<table>
+  <tbody>
+    <tr><td><strong>Merkle Root (SHA-256)</strong></td><td><code>${escapeHtml(registerIntegrity.root)}</code></td></tr>
+    <tr><td><strong>Leaves Covered</strong></td><td>${escapeHtml(String(registerIntegrity.leafCount))} chained seal record(s)</td></tr>
+  </tbody>
+</table>
+<p>The root covers ONLY the chained leaves counted above — the retained register window — and is a digest for comparison, not a signature. It verifies nothing by itself: recompute it from the register and compare.</p>`;
+  } else {
+    registerCheckpointHtml = '<p>At export time the register held no chained seal records, so no root is reported.</p>';
+  }
+
   // ---- Coverage statement: what could NOT be read ----
   const coverageStatement = failedSources.length > 0
     ? `<p><strong>Coverage gaps:</strong> the following sources could not be read during this evaluation: ${escapeHtml(failedSources.join(', '))}. The evaluation is therefore not a complete census of contributors.</p>`
@@ -581,6 +616,9 @@ ${coverageStatement}
   <thead><tr><th>Detected At</th><th>Sealed Digest</th><th>Live Digest</th><th>Difference</th></tr></thead>
   <tbody>${tamperEventRows || '<tr><td colspan="4">No tamper events were recorded for this seal.</td></tr>'}</tbody>
 </table>
+<hr/>
+<h2>Register Integrity Checkpoint</h2>
+${registerCheckpointHtml}
 <hr/>
 <h2>Storage Limitations</h2>
 <p>Audit records are held in the tenant-scoped Atlassian Forge Key-Value Store, which is not an immutable or FIPS-validated repository; immutability of this ledger is not provided by this application.</p>

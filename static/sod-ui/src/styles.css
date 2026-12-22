@@ -31,7 +31,8 @@
   /* Visible focus indicators for every interactive element. The outline is
      never removed without a replacement: this rule provides the replacement.
      Tailwind's `focus:outline-none` utility is deliberately not used
-     anywhere in this app. */
+     anywhere in this app. The violet ring is the Advanced build's accent —
+     it keeps focus styling distinct from the base Aegis Shield UI. */
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
@@ -39,7 +40,7 @@
   textarea:focus-visible,
   summary:focus-visible,
   [tabindex]:focus-visible {
-    outline: 2px solid #1d4ed8;
+    outline: 2px solid #6d28d9;
     outline-offset: 2px;
     border-radius: 3px;
   }
@@ -104,20 +105,22 @@
   }
 }
 
-/* Enterprise UI custom scrollbars */
+/* Enterprise UI custom scrollbars — violet-tinted in the Advanced build,
+   one of the small surface-level cues that distinguishes it from the base
+   Aegis Shield UI at a glance. */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #f1f5f9;
+  background: #f5f3ff;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #ddd6fe;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #c4b5fd;
 }
 
 /* Very narrow containers (the Jira issue context sidebar is ~320px) need a

@@ -696,6 +696,28 @@ test('the manifest requests only the scopes the code actually exercises', () => 
   }
 });
 
+test('the app declares rovo discovery metadata within the platform limits', () => {
+  // The manifest declares rovo:skill and rovo:mcp modules, so app.rovo
+  // is REQUIRED (enforced by the platform from 5 Jan 2027). The limits
+  // below are the documented ones: tag <= 8 chars, description <= 100
+  // chars, combined keyword length <= 50 chars.
+  const rovo = manifest.app?.rovo;
+  assert.ok(rovo && typeof rovo === 'object', 'manifest.app.rovo is missing — required because the manifest declares rovo:skill/rovo:mcp modules');
+
+  assert.equal(typeof rovo.tag, 'string', 'app.rovo.tag must be a string');
+  assert.ok(rovo.tag.length > 0 && rovo.tag.length <= 8, `app.rovo.tag "${rovo.tag}" must be 1-8 characters`);
+
+  assert.equal(typeof rovo.description, 'string', 'app.rovo.description must be a string');
+  assert.ok(rovo.description.length > 0 && rovo.description.length <= 100, `app.rovo.description must be 1-100 characters (got ${rovo.description.length})`);
+
+  assert.ok(Array.isArray(rovo.keywords) && rovo.keywords.length > 0, 'app.rovo.keywords must be a non-empty list');
+  for (const keyword of rovo.keywords) {
+    assert.equal(typeof keyword, 'string', 'every app.rovo keyword must be a string');
+  }
+  const totalLength = rovo.keywords.reduce((sum, keyword) => sum + keyword.length, 0);
+  assert.ok(totalLength <= 50, `combined app.rovo keyword length is ${totalLength}, limit is 50`);
+});
+
 test('the app runtime is a supported Node runtime', () => {
   // An unsupported runtime string is rejected by `forge lint` and by
   // the deploy pipeline, so the manifest must name one Forge supports.

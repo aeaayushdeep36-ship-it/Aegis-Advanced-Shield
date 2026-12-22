@@ -23,7 +23,10 @@ const MOCKS = {
   '@forge/api': new URL('./forge-api.mjs', import.meta.url).href,
   '@forge/kvs': new URL('./forge-kvs.mjs', import.meta.url).href,
   '@forge/resolver': new URL('./forge-resolver.mjs', import.meta.url).href,
-  '@forge/bridge': new URL('./forge-bridge.mjs', import.meta.url).href
+  '@forge/bridge': new URL('./forge-bridge.mjs', import.meta.url).href,
+  // Aegis Advanced B4: the object-store SDK is faked so the export
+  // archive's presigned-URL contract is testable without a Forge runtime.
+  '@forge/object-store': new URL('./forge-object-store.mjs', import.meta.url).href
 };
 
 export async function resolve(specifier, context, nextResolve) {

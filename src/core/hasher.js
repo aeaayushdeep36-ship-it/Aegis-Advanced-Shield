@@ -59,6 +59,39 @@ export const SNAPSHOT_VERSION = '1.2';
  */
 export const CANONICALIZATION_SCHEME = 'RFC8785-SUBSET-v1';
 
+/**
+ * HASH ALGORITHM ALLOW-LIST (agility with a fence)
+ * ------------------------------------------------
+ * Seal records declare the algorithm that produced their digests
+ * (`hashAlgorithm`), and the verification path dispatches on the RECORDED
+ * value — so the evidence digest can move to a stronger algorithm in the
+ * future without invalidating a single existing seal. That is hash
+ * agility.
+ *
+ * The allow-list is the fence: an algorithm nobody vouches for cannot be
+ * requested, and an UNRECOGNISED algorithm found in a stored record is
+ * reported as UNVERIFIABLE (a verification gap, disclosed) rather than
+ * silently treated as broken or silently trusted.
+ */
+export const HASH_ALGORITHMS = ['sha256', 'sha512'];
+
+/**
+ * DEFAULT_HASH_ALGORITHM — what new seals are written with. Changing this
+ * is a deliberate, disclosed act: old seals keep verifying under their
+ * own recorded algorithm.
+ */
+export const DEFAULT_HASH_ALGORITHM = 'sha256';
+
+/**
+ * isHashAlgorithm(name) — true when `name` is on the allow-list.
+ *
+ * @param {any} name
+ * @returns {boolean}
+ */
+export function isHashAlgorithm(name) {
+  return HASH_ALGORITHMS.includes(name);
+}
+
 // ---------------------------------------------------------------------------
 // Canonical serialization
 // ---------------------------------------------------------------------------
@@ -207,17 +240,27 @@ export function canonicalStringify(value) {
 }
 
 /**
- * computeHash(payload) — Compute SHA-256 hex digest of a canonicalized payload.
+ * computeHash(payload, algorithm) — Compute the hex digest of a
+ * canonicalized payload under an allow-listed algorithm.
  *
  * @param {any} payload - Any value. Will be canonicalized then serialized
  *        with the canonical serializer (NOT JSON.stringify — see
  *        canonicalStringify for why).
- * @returns {string} Hex-encoded SHA-256 digest (64 characters)
+ * @param {string} [algorithm] - One of HASH_ALGORITHMS. Defaults to
+ *        DEFAULT_HASH_ALGORITHM ('sha256'). An unlisted algorithm is a
+ *        programming fault and throws — it must never silently fall back
+ *        to a different digest than the caller asked for.
+ * @returns {string} Hex-encoded digest (64 chars for sha256, 128 for sha512)
  */
-export function computeHash(payload) {
+export function computeHash(payload, algorithm = DEFAULT_HASH_ALGORITHM) {
+  if (!isHashAlgorithm(algorithm)) {
+    throw new Error(
+      `computeHash: algorithm "${String(algorithm)}" is not on the allow-list (${HASH_ALGORITHMS.join(', ')})`
+    );
+  }
   const canonical = canonicalize(payload);
   const jsonStr = canonicalStringify(canonical);
-  return createHash('sha256').update(jsonStr, 'utf8').digest('hex');
+  return createHash(algorithm).update(jsonStr, 'utf8').digest('hex');
 }
 
 // ---------------------------------------------------------------------------

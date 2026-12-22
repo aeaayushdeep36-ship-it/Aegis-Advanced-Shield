@@ -16,6 +16,18 @@
  *   - seedDemoScenario    → Trigger the 1-click demo seeder
  *   - exportAuditReport   → Publish a Confluence audit packet
  *   - getSoxLedgerExport  → Formal SOX/DORA/FDA audit ledger export
+ *   - getFreezePolicy     → Read the change freeze window policy
+ *   - saveFreezePolicy    → Validate and persist the freeze window policy
+ *   - getJsmPolicy        → Read the JSM requester-independence policy (C4)
+ *   - saveJsmPolicy       → Validate and persist the JSM policy (C4)
+ *   - getQuorumPolicy     → Read the N-eye quorum policy (C1)
+ *   - saveQuorumPolicy    → Validate and persist the quorum policy (C1)
+ *   - recordQuorumApproval→ Record the acting user's approval (C1)
+ *   - getQuorumStatus     → Quorum register + staleness for an issue (C1)
+ *   - getSigningKeyStatus → Keyring status, PUBLIC material only (C3)
+ *   - rotateSigningKey    → Retire the active signing key (C3)
+ *   - getApprovalAnomalies→ Behavioural observations over the register
+ *   - getMerkleCheckpoint → Register-integrity root + pinned checkpoint
  *
  * SECURITY POSTURE
  * ----------------
@@ -39,8 +51,32 @@ import {
   getAuditStats,
   listAllSeals,
   purgeLegacyAndDemoSeals,
+  getFreezePolicyRecord,
+  saveFreezePolicyRecord,
+  getMerkleCheckpointRecord,
+  computeRegisterMerkleRoot,
+  refreshMerkleCheckpoint,
+  getSweepState,
+  getJsmPolicyRecord,
+  saveJsmPolicyRecord,
+  getQuorumPolicyRecord,
+  saveQuorumPolicyRecord,
+  clearQuorumPolicyRecord,
   AUDIT_INDEX_CAP
 } from '../core/storage.js';
+import { detectAnomalies } from '../core/anomalies.js';
+import { normaliseFreezeWindows } from '../core/freezePolicy.js';
+import { normaliseJsmPolicy } from '../core/jsmPolicy.js';
+import {
+  normaliseQuorumPolicy,
+  MAX_QUORUM,
+  recordQuorumApproval,
+  checkQuorumForSeal,
+  getQuorumStatus,
+  buildQuorumBlockMessage
+} from '../core/quorumPolicy.js';
+import { getPublicKeyStatus, rotateSigningKey } from '../core/sealSigner.js';
+import { listExportArchives, readExportArchive } from '../core/exportArchive.js';
 import { getIssue, getRemoteLinks, resolveUserProfiles, getSiteBaseUrl } from '../services/jiraClient.js';
 import { getPage } from '../services/confluenceClient.js';
 import { extractLinkedPageIds } from '../core/confluenceLinks.js';
@@ -161,6 +197,11 @@ resolver.define('getIssueClearance', async ({ payload, context }) => {
       // control, not evidence that the control operated on a real change.
       isDemo: tamperResult.isDemo === true,
       tamperEvents: tamperResult.tamperEvents || [],
+      // The record-integrity verdict for the seal itself (C3):
+      // VALID | INVALID | UNSIGNED | UNVERIFIABLE, with the signing key
+      // id and a reason when the check could not complete. INVALID is a
+      // RECORD-level tamper signal; UNVERIFIABLE is a gap, never a pass.
+      signature: tamperResult.signature || null,
       cleanApprovers,
       diff: tamperResult.diff || [],
       contributors: clearanceResult.contributors || [],
@@ -268,6 +309,44 @@ resolver.define('approveAndSeal', async ({ payload, context }) => {
         conflicts: clearanceResult.conflicts,
         error: 'SOD_CONFLICT',
         message: `Cannot seal: ${clearanceResult.conflicts.length} SoD conflict(s) detected.`
+      };
+    }
+
+    // ---- N-eye quorum gate (C1) ----
+    // When a quorum policy is configured, sealing requires N distinct
+    // recorded approvals of the issue's CURRENT state, and the sealing
+    // actor must be one of them — the person attesting is one of the
+    // recorded approvers. With no policy the legacy single-independent-
+    // approver model stands, and the seal discloses that quorum was not
+    // applied. The issue read is the SAME one the clearance decision
+    // above and the snapshot below are built from.
+    const quorum = await checkQuorumForSeal(issueKey, actorId, issueData);
+
+    if (quorum.status === 'CORRUPT') {
+      return {
+        status: 'BLOCKED',
+        sealStatus: 'INDETERMINATE',
+        cleared: false,
+        conflicts: [],
+        error: 'QUORUM_POLICY_CORRUPT',
+        message: `Cannot seal: the quorum policy record could not be read (${quorum.errors[0]}). Aegis Shield will not seal against a policy it cannot understand.`
+      };
+    }
+    if (quorum.quorumApplied && !quorum.satisfied) {
+      return {
+        status: 'BLOCKED',
+        sealStatus: 'QUORUM_UNSATISFIED',
+        cleared: false,
+        conflicts: [],
+        error: 'QUORUM_UNSATISFIED',
+        quorum: {
+          required: quorum.required,
+          recorded: quorum.recorded,
+          current: quorum.current,
+          staleCount: quorum.staleCount,
+          actorRecorded: quorum.actorRecorded
+        },
+        message: buildQuorumBlockMessage(issueKey, quorum)
       };
     }
 
@@ -424,13 +503,37 @@ resolver.define('approveAndSeal', async ({ payload, context }) => {
       // The violation history survives a re-seal. Erasing it would make the
       // remediation look like a clean approval.
       tamperEvents: carriedTamperEvents,
-      resealHistory: [...resealHistory, ...priorApprovals]
+      resealHistory: [...resealHistory, ...priorApprovals],
+      // ---- N-eye quorum evidence (C1) ----
+      // What the seal attests about the approval quorum. `applied: false`
+      // with reason NO_POLICY is a complete, honest answer: the legacy
+      // single-independent-approver model was in force at sealing time.
+      quorum: quorum.quorumApplied
+        ? {
+            applied: true,
+            required: quorum.required,
+            recorded: quorum.recorded,
+            current: quorum.current,
+            staleCount: quorum.staleCount,
+            actorRecorded: quorum.actorRecorded,
+            approvers: quorum.approvers,
+            evaluatedAt: sealedAt
+          }
+        : {
+            applied: false,
+            reason: quorum.reason || null,
+            evaluatedAt: sealedAt
+          }
     });
 
     // Register doc-watch for each linked Confluence page
     for (const pageId of linkedPageIds) {
       await registerDocWatch(pageId, issueKey);
     }
+
+    const quorumNote = quorum.quorumApplied
+      ? ` Sealed under the N-eye quorum: ${quorum.current} current approver(s) of ${quorum.required} required.`
+      : '';
 
     return {
       status: 'SEALED',
@@ -444,10 +547,16 @@ resolver.define('approveAndSeal', async ({ payload, context }) => {
       cleared: true,
       isTampered: false,
       isDemo,
-      message: isDemo
+      // What the seal now attests about the approval quorum (C1).
+      quorum: {
+        applied: quorum.quorumApplied === true,
+        required: quorum.quorumApplied ? quorum.required : null,
+        current: quorum.quorumApplied ? quorum.current : 0
+      },
+      message: (isDemo
         ? `Sandbox demo issue ${issueKey} sealed (SHA-256: ${sealedHash.slice(0, 16)}...). ` +
           'This seal demonstrates the control; it is excluded from the audited population and from the SOX ledger.'
-        : `Issue ${issueKey} sealed. SHA-256: ${sealedHash.slice(0, 16)}...`
+        : `Issue ${issueKey} sealed. SHA-256: ${sealedHash.slice(0, 16)}...`) + quorumNote
     };
   } catch (err) {
     console.error('[uiResolver] approveAndSeal error:', err?.message);
@@ -526,6 +635,12 @@ resolver.define('getAuditMetrics', async () => {
     const signerIds = audited.slice(0, 15).map(s => s.sealedBy).filter(Boolean);
     const profiles = await resolveUserProfiles(signerIds);
 
+    // The scheduled sweep's last run record rides along with the metrics so
+    // the dashboard's coverage card costs no extra round trip. A sweep that
+    // has never run (or whose record is unreadable) reports null — the UI
+    // then says "has not run yet" instead of inventing a last-run time.
+    const sweep = await getSweepState().catch(() => null);
+
     // The pass rate is a MEASUREMENT over the audited population. When
     // the population is empty the honest value is null, not 100% — a 100%
     // pass rate on zero samples is a misleading number to put in front of
@@ -576,6 +691,8 @@ resolver.define('getAuditMetrics', async () => {
       corruptCount: corruptCount ?? 0,
       // How many demo records were kept out of the numbers above.
       demoExcluded: demoSeals.length,
+      // Last scheduled-sweep run record (or null when it has never run).
+      sweep,
       recentSeals: allSeals.slice(0, 15).map(s => ({
         issueKey: s.issueKey,
         summary: s.snapshot?.issue?.summary || s.snapshot?.summary || null,
@@ -607,6 +724,7 @@ resolver.define('getAuditMetrics', async () => {
       unreadableCount: 0,
       corruptCount: 0,
       demoExcluded: 0,
+      sweep: null,
       recentSeals: [],
       status: 'ERROR'
     };
@@ -1108,4 +1226,420 @@ resolver.define('getSoxLedgerExport', async ({ payload, context }) => {
 });
 
 // Export the resolver handler for Forge
+// ---------------------------------------------------------------------------
+// getFreezePolicy / saveFreezePolicy — change freeze window administration
+// ---------------------------------------------------------------------------
+
+/**
+ * Both operations share ONE normalisation implementation
+ * (core/freezePolicy.js) with the workflow validator's gate, so the editor
+ * in the Audit Vault and the validator can never disagree about what a
+ * valid window is. A record the validator would call CORRUPT can never be
+ * written from here: saveFreezePolicy rejects the whole submission.
+ */
+resolver.define('getFreezePolicy', async () => {
+  try {
+    const raw = await getFreezePolicyRecord();
+    const { windows, errors } = normaliseFreezeWindows(raw);
+    return {
+      windows: windows.map((w) => ({ start: w.startISO, end: w.endISO, label: w.label })),
+      errors,
+      status: errors.length > 0 ? 'CORRUPT' : 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getFreezePolicy error:', err?.message);
+    return { windows: [], errors: [err?.message || 'unknown error'], status: 'ERROR' };
+  }
+});
+
+resolver.define('saveFreezePolicy', async ({ payload }) => {
+  // An absent windows field is a client fault, not an intentional clear:
+  // an accidental undefined must not silently wipe the freeze policy.
+  // Clearing is still possible — send an explicit empty list.
+  if (!Array.isArray(payload?.windows)) {
+    return {
+      status: 'ERROR',
+      errors: ['windows must be a list of freeze windows (send an empty list to clear the policy)'],
+      windows: []
+    };
+  }
+  const { windows, errors } = normaliseFreezeWindows(payload.windows);
+  if (errors.length > 0) {
+    // Refuse the whole submission rather than saving a partial policy:
+    // a freeze list with a hole in it is not a freeze list.
+    return { status: 'ERROR', errors, windows: [] };
+  }
+  try {
+    const stored = windows.map((w) => ({ start: w.startISO, end: w.endISO, label: w.label }));
+    await saveFreezePolicyRecord(stored);
+    return { status: 'OK', errors: [], windows: stored };
+  } catch (err) {
+    console.error('[uiResolver] saveFreezePolicy error:', err?.message);
+    return { status: 'ERROR', errors: [err?.message || 'unknown error'], windows: [] };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getJsmPolicy / saveJsmPolicy — JSM requester-independence policy (C4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the configured JSM issue-type policy. With no record the disclosed
+ * default (['Service Request']) is in force and `isDefault: true` says so —
+ * the UI must never render the default as an administrator's choice.
+ */
+resolver.define('getJsmPolicy', async () => {
+  try {
+    const raw = await getJsmPolicyRecord();
+    const policy = normaliseJsmPolicy(raw);
+    return {
+      requestIssueTypes: policy.requestIssueTypes,
+      isDefault: policy.isDefault,
+      errors: policy.errors,
+      status: policy.errors.length > 0 ? 'CORRUPT' : 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getJsmPolicy error:', err?.message);
+    return {
+      requestIssueTypes: [],
+      isDefault: false,
+      errors: [err?.message || 'unknown error'],
+      status: 'ERROR'
+    };
+  }
+});
+
+resolver.define('saveJsmPolicy', async ({ payload }) => {
+  // An absent field is a client fault, not an intentional clear: an
+  // accidental undefined must not silently wipe the policy. Disabling the
+  // gate is still possible — send an explicit empty list, which the gate
+  // then discloses as policyDisabled.
+  if (!Array.isArray(payload?.requestIssueTypes)) {
+    return {
+      status: 'ERROR',
+      errors: ['requestIssueTypes must be a list of issue type names (send an empty list to disable JSM gating)'],
+      requestIssueTypes: []
+    };
+  }
+  const policy = normaliseJsmPolicy({ requestIssueTypes: payload.requestIssueTypes });
+  if (policy.errors.length > 0) {
+    // Refuse the whole submission rather than saving a partial policy:
+    // a detection list with a hole in it is not a detection list.
+    return { status: 'ERROR', errors: policy.errors, requestIssueTypes: [] };
+  }
+  try {
+    await saveJsmPolicyRecord({ requestIssueTypes: policy.requestIssueTypes });
+    return { status: 'OK', errors: [], requestIssueTypes: policy.requestIssueTypes, isDefault: false };
+  } catch (err) {
+    console.error('[uiResolver] saveJsmPolicy error:', err?.message);
+    return { status: 'ERROR', errors: [err?.message || 'unknown error'], requestIssueTypes: [] };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getQuorumPolicy / saveQuorumPolicy — N-eye quorum policy (C1)
+// ---------------------------------------------------------------------------
+
+resolver.define('getQuorumPolicy', async () => {
+  try {
+    const raw = await getQuorumPolicyRecord();
+    const policy = normaliseQuorumPolicy(raw);
+    return {
+      requiredApprovers: policy.requiredApprovers,
+      configured: policy.configured,
+      maxQuorum: MAX_QUORUM,
+      errors: policy.errors,
+      status: policy.errors.length > 0 ? 'CORRUPT' : 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getQuorumPolicy error:', err?.message);
+    return {
+      requiredApprovers: null,
+      configured: false,
+      maxQuorum: MAX_QUORUM,
+      errors: [err?.message || 'unknown error'],
+      status: 'ERROR'
+    };
+  }
+});
+
+resolver.define('saveQuorumPolicy', async ({ payload }) => {
+  // An absent field is a client fault, not an intentional clear — same
+  // discipline as the JSM and freeze policies. Clearing back to the legacy
+  // single-approver model is an explicit act: send requiredApprovers: null.
+  if (!('requiredApprovers' in (payload || {}))) {
+    return {
+      status: 'ERROR',
+      errors: [`requiredApprovers must be an integer 1..${MAX_QUORUM}, or null to clear the policy`],
+      configured: false,
+      requiredApprovers: null
+    };
+  }
+  const n = payload.requiredApprovers;
+  if (n === null) {
+    try {
+      await clearQuorumPolicyRecord();
+      return { status: 'OK', errors: [], requiredApprovers: null, configured: false, cleared: true };
+    } catch (err) {
+      console.error('[uiResolver] saveQuorumPolicy clear error:', err?.message);
+      return { status: 'ERROR', errors: [err?.message || 'unknown error'], configured: false, requiredApprovers: null };
+    }
+  }
+  const policy = normaliseQuorumPolicy({ requiredApprovers: n });
+  if (policy.errors.length > 0) {
+    return { status: 'ERROR', errors: policy.errors, configured: false, requiredApprovers: null };
+  }
+  try {
+    await saveQuorumPolicyRecord({ requiredApprovers: policy.requiredApprovers });
+    return { status: 'OK', errors: [], requiredApprovers: policy.requiredApprovers, configured: true };
+  } catch (err) {
+    console.error('[uiResolver] saveQuorumPolicy error:', err?.message);
+    return { status: 'ERROR', errors: [err?.message || 'unknown error'], configured: false, requiredApprovers: null };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// recordQuorumApproval / getQuorumStatus — the approval register (C1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Record the ACTING user's approval of an issue's current state (C1).
+ * The module requires a full evaluateClearance CLEARED before anything is
+ * recorded, so a contributor — or an approver whose independence could not
+ * be verified — can never join the quorum. Fail-closed on CONFLICT and
+ * INDETERMINATE alike.
+ */
+resolver.define('recordQuorumApproval', async ({ payload, context }) => {
+  const issueKey = payload?.issueKey || context?.extension?.issue?.key;
+  const actorId = context?.accountId;
+
+  if (!issueKey) {
+    return { status: 'ERROR', error: 'No issue key available' };
+  }
+  if (!actorId) {
+    return {
+      status: 'BLOCKED',
+      reason: 'NO_ACTOR',
+      issueKey,
+      message: 'Cannot record a quorum approval: the acting user could not be identified. Aegis Shield does not record approvals of nobody.'
+    };
+  }
+
+  try {
+    const result = await recordQuorumApproval(issueKey, actorId);
+
+    if (result.status === 'CORRUPT') {
+      return {
+        status: 'BLOCKED',
+        reason: 'POLICY_CORRUPT',
+        issueKey,
+        errors: result.errors,
+        message: `Cannot record: the quorum policy record could not be read (${result.errors[0]}).`
+      };
+    }
+    if (result.status === 'BLOCKED') {
+      return { ...result, actorId };
+    }
+    return {
+      ...result,
+      actorId,
+      message: result.required === null
+        ? `Approval recorded for ${issueKey}. No quorum policy is configured, so this approval does not yet gate sealing (legacy single-approver model in force).`
+        : `Approval recorded for ${issueKey}. ${result.recorded} approval(s) on the register; ${result.required} required to seal.`
+    };
+  } catch (err) {
+    console.error('[uiResolver] recordQuorumApproval error:', err?.message);
+    return { status: 'ERROR', error: err?.message || 'unknown error', issueKey, actorId };
+  }
+});
+
+/**
+ * Read-only quorum status for the issue panel (C1): the policy, the
+ * register, and which entries are current against the issue's present
+ * state. Never a verdict of its own — observations, not accusations.
+ */
+resolver.define('getQuorumStatus', async ({ payload, context }) => {
+  const issueKey = payload?.issueKey || context?.extension?.issue?.key;
+  if (!issueKey) {
+    return { status: 'ERROR', error: 'No issue key available' };
+  }
+  try {
+    const result = await getQuorumStatus(issueKey);
+    return { ...result, issueKey };
+  } catch (err) {
+    console.error('[uiResolver] getQuorumStatus error:', err?.message);
+    return { status: 'ERROR', error: err?.message || 'unknown error', issueKey };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getSigningKeyStatus / rotateSigningKey — the seal signing keyring (C3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Keyring status for the admin UI (C3). PUBLIC material only — private
+ * key bytes never leave the backend, and this op is the single sanctioned
+ * reader for surfaces. The honest caveat travels with the answer: the
+ * keyring lives in the same KVS trust domain as the seals, so signing is
+ * defence in depth, not a new security boundary.
+ */
+resolver.define('getSigningKeyStatus', async () => {
+  try {
+    const status = await getPublicKeyStatus();
+    return {
+      ...status,
+      caveat: 'The signing keyring is stored in the same KVS trust domain as the seal records. ' +
+        'Signing raises the bar for record alteration (defence in depth); it is NOT a new security boundary.'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getSigningKeyStatus error:', err?.message);
+    return {
+      status: 'ERROR',
+      activeKeyId: null,
+      keyCount: 0,
+      keys: [],
+      error: err?.message || 'unknown error'
+    };
+  }
+});
+
+/**
+ * Rotate the seal signing key (C3). The retired key is KEPT so every
+ * seal signed under it stays verifiable; rotation never invalidates an
+ * existing seal — new seals are signed with the new active key.
+ */
+resolver.define('rotateSigningKey', async () => {
+  try {
+    const result = await rotateSigningKey();
+    return {
+      status: 'OK',
+      ...result,
+      message: `New signing key ${result.activeKeyId} activated. ${result.retiredKeyIds.length} key(s) retired but retained for verification of existing seals.`
+    };
+  } catch (err) {
+    console.error('[uiResolver] rotateSigningKey error:', err?.message);
+    return {
+      status: 'ERROR',
+      error: err?.message || 'unknown error'
+    };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getApprovalAnomalies — behavioural observations over the register
+// ---------------------------------------------------------------------------
+
+/**
+ * Demo artefacts are excluded BEFORE the heuristics run (includeDemo:false),
+ * exactly as the KPI census excludes them: a sandbox approver bursting
+ * across fake seals must not raise a signal about production behaviour.
+ * The result is labelled OBSERVATION by the engine itself — this op adds
+ * no verdict of its own.
+ */
+resolver.define('getApprovalAnomalies', async ({ payload }) => {
+  try {
+    const { seals } = await listAllSeals(AUDIT_CENSUS_LIMIT, 0, { includeDemo: false });
+    const result = detectAnomalies(seals, { thresholds: payload?.thresholds });
+    return { ...result, status: 'OK' };
+  } catch (err) {
+    console.error('[uiResolver] getApprovalAnomalies error:', err?.message);
+    return {
+      anomalies: [],
+      populationCount: 0,
+      unattributedCount: 0,
+      thresholds: {},
+      interpretation: 'OBSERVATION',
+      status: 'ERROR',
+      error: err?.message
+    };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getMerkleCheckpoint — register-integrity root and its pinned checkpoint
+// ---------------------------------------------------------------------------
+
+/**
+ * The root is recomputed from the CURRENT register on every call; the
+ * pinned checkpoint is a separate, older record. `matchesStored` therefore
+ * answers "has the register changed since the pin?" — a pin that always
+ * "matches" itself would be decoration.
+ *
+ * payload.pin === true records the fresh root as the new pin (an explicit
+ * administrator action). Nothing in the background re-pins: a moved root
+ * must always mean the register moved.
+ */
+resolver.define('getMerkleCheckpoint', async ({ payload }) => {
+  try {
+    const fresh = await computeRegisterMerkleRoot();
+
+    if (payload?.pin === true && fresh) {
+      const record = await refreshMerkleCheckpoint();
+      return {
+        checkpoint: record,
+        freshRoot: fresh.root,
+        freshLeafCount: fresh.leafCount,
+        matchesStored: true,
+        pinned: true,
+        status: 'OK'
+      };
+    }
+
+    const stored = await getMerkleCheckpointRecord();
+    return {
+      checkpoint: stored,
+      freshRoot: fresh ? fresh.root : null,
+      freshLeafCount: fresh ? fresh.leafCount : 0,
+      matchesStored: Boolean(stored && fresh && stored.root === fresh.root),
+      pinned: false,
+      status: 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getMerkleCheckpoint error:', err?.message);
+    return {
+      checkpoint: null,
+      freshRoot: null,
+      freshLeafCount: 0,
+      matchesStored: false,
+      pinned: false,
+      status: 'ERROR',
+      error: err?.message
+    };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// B4 (Aegis Advanced) — object store export archive
+// ---------------------------------------------------------------------------
+
+/**
+ * listExportArchives — every readable archived audit packet, newest first.
+ * Dead index entries are skipped and counted by the core module; this op
+ * reports them rather than hiding them.
+ */
+resolver.define('listExportArchives', async () => {
+  try {
+    const { archives, skipped } = await listExportArchives();
+    return { status: 'OK', archives, skipped };
+  } catch (err) {
+    console.error('[uiResolver] listExportArchives error:', err?.message);
+    return { status: 'ERROR', archives: [], skipped: 0, error: err?.message };
+  }
+});
+
+/**
+ * readExportArchive — download an archived packet and verify its checksum.
+ * `verified: false` is a tamper-evident read failure and is reported as
+ * one; it is never presented as content that could be trusted.
+ */
+resolver.define('readExportArchive', async ({ payload }) => {
+  try {
+    const result = await readExportArchive(payload?.objectKey);
+    return { status: 'OK', ...result };
+  } catch (err) {
+    console.error('[uiResolver] readExportArchive error:', err?.message);
+    return { status: 'ERROR', found: false, error: err?.message };
+  }
+});
+
 export const uiResolverHandler = resolver.getDefinitions();
